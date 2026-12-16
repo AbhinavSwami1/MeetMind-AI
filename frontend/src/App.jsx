@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { useRoom } from "./useRoom.js";
+import { useRoom, SERVER } from "./useRoom.js";
+import { History, Detail, NotesView, exportUrl } from "./Meetings.jsx";
 
 const code = () => Math.random().toString(36).slice(2, 5) + "-" + Math.random().toString(36).slice(2, 6);
 const time = (ts) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -10,9 +11,11 @@ export default function App() {
   const [joinCode, setJoinCode] = useState(() => location.hash.slice(1)); // invite links prefill this
   const [session, setSession] = useState(null); // { roomId, create }
   const [err, setErr] = useState("");
+  const [detail, setDetail] = useState(null); // meeting id whose saved notes are open
   useEffect(() => { if (location.hash.length > 1) setMode("join"); }, []);
 
-  if (session) return <Room {...session} name={name} onLeave={() => { setSession(null); location.hash = ""; }} />;
+  if (detail) return <Detail id={detail} onBack={() => setDetail(null)} />;
+  if (session) return <Room {...session} name={name} onLeave={() => { setSession(null); location.hash = ""; }} onSummary={(id) => { setSession(null); location.hash = ""; setDetail(id); }} />;
 
   const start = (e) => {
     e.preventDefault();
@@ -45,6 +48,7 @@ export default function App() {
         <p className="cap"><b>Sam</b> I'll fix the login bug by tomorrow.</p>
         <div className="recap"><h4>Action items</h4><p>Sam: fix the login bug by tomorrow</p><h4>Decision</h4><p>Beta ships Friday</p></div>
       </aside>
+      <History onOpen={setDetail} />
     </main>
   );
 }
@@ -61,7 +65,7 @@ function Video({ stream, muted, label, off }) {
   );
 }
 
-function Room({ roomId, name, create, onLeave }) {
+function Room({ roomId, name, create, onLeave, onSummary }) {
   const r = useRoom(roomId, name, create);
   const [tab, setTab] = useState("chat");
   const [msg, setMsg] = useState("");
@@ -73,6 +77,10 @@ function Room({ roomId, name, create, onLeave }) {
 
   if (r.status === "error")
     return <main className="lobby"><section><h1>Couldn't join</h1><p className="lede">{r.error}</p><button className="primary" onClick={onLeave}>Back to start</button></section></main>;
+
+  if (r.status === "ended")
+    return <main className="lobby"><section><h1>Meeting ended</h1><p className="lede">The host ended this meeting. Its transcript and chat are saved.</p>
+      <div className="actions"><button className="primary" onClick={() => onSummary(r.meetingId)}>View notes and transcript</button><button className="ghost" onClick={onLeave}>Home</button></div></section></main>;
 
   const peerList = Object.entries(r.peers);
   const copy = () => { navigator.clipboard.writeText(location.href); setCopied(true); setTimeout(() => setCopied(false), 1500); };
@@ -92,9 +100,9 @@ function Room({ roomId, name, create, onLeave }) {
       </div>
       <aside className="panel">
         <nav role="tablist">
-          {["chat", "captions", "notes"].map((t) => <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>{t === "notes" ? "AI notes" : t}</button>)}
+          {["chat", "captions", "people", "notes"].map((t) => <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>{t === "notes" ? "AI notes" : t}</button>)}
         </nav>
-        {tab !== "notes" && (
+        {(tab === "chat" || tab === "captions") && (
           <div className="feed" ref={feedRef}>
             {list.length === 0 && <p className="hint">{tab === "chat" ? "No messages yet." : "Turn on captions and start talking. Everything said appears here."}</p>}
             {list.map((m, i) => <p key={i} className={`line ${m.id && m.id === r.myId ? "mine" : ""}`}><b>{m.name}</b><time>{time(m.ts)}</time><br />{m.text}</p>)}
@@ -102,16 +110,18 @@ function Room({ roomId, name, create, onLeave }) {
         )}
         {tab === "chat" && <form className="send" onSubmit={send}><input value={msg} onChange={(e) => setMsg(e.target.value)} placeholder="Message everyone" /><button className="primary">Send</button></form>}
         {tab === "captions" && <p className="hint pad">{r.captions ? "Your speech is being captioned." : "Captions are off. Use the Captions button below."}</p>}
+        {tab === "people" && (
+          <ul className="feed people">
+            <li><b>{name} (you)</b>{r.isHost && <span className="badge">Host</span>}</li>
+            {peerList.map(([id, p]) => <li key={id}><b>{p.name}</b>{id === r.hostId && <span className="badge">Host</span>}<span className="hint">{p.state || "connecting"}</span></li>)}
+          </ul>
+        )}
         {tab === "notes" && (
           <div className="feed">
-            <button className="primary wide" disabled={r.notesLoading} onClick={r.generateNotes}>{r.notesLoading ? "Writing notes…" : "Generate meeting notes"}</button>
+            <button className="primary wide" disabled={r.notesLoading} onClick={r.generateNotes}>{r.notesLoading ? "Writing notes…" : r.notes ? "Regenerate notes" : "Generate meeting notes"}</button>
             {!r.notes && <p className="hint">Notes are built from the captions, so turn those on first.</p>}
-            {r.notes && <article className="recap">
-              <h4>Summary</h4><p>{r.notes.summary}</p>
-              {!!r.notes.decisions?.length && <><h4>Decisions</h4><ul>{r.notes.decisions.map((d, i) => <li key={i}>{d}</li>)}</ul></>}
-              {!!r.notes.actionItems?.length && <><h4>Action items</h4><ul>{r.notes.actionItems.map((a, i) => <li key={i}>{a.owner && <b>{a.owner}: </b>}{a.task}</li>)}</ul></>}
-              <small>{r.notes.source === "claude" ? "Written by Claude" : "Basic summary. Add an API key on the server for full AI notes."}</small>
-            </article>}
+            {r.notes && <NotesView notes={r.notes} />}
+            {r.notes && r.meetingId && <a className="ghost dl" href={exportUrl(r.meetingId)}>Download notes (.md)</a>}
           </div>
         )}
       </aside>
@@ -120,6 +130,7 @@ function Room({ roomId, name, create, onLeave }) {
         <button aria-pressed={!r.cam} onClick={r.toggleCam}>{r.cam ? "Stop video" : "Start video"}</button>
         <button aria-pressed={r.sharing} onClick={r.toggleShare}>{r.sharing ? "Stop sharing" : "Share screen"}</button>
         <button aria-pressed={r.captions} onClick={r.toggleCaptions}>{r.captions ? "Captions on" : "Captions"}</button>
+        {r.isHost && <button className="leave" onClick={() => window.confirm("End the meeting for everyone?") && r.endMeeting()}>End for all</button>}
         <button className="leave" onClick={onLeave}>Leave</button>
       </footer>
     </div>

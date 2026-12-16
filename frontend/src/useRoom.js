@@ -2,7 +2,10 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import { io } from "socket.io-client";
 
 export const SERVER = import.meta.env.VITE_SERVER_URL || "http://localhost:5000";
-const ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+const env = import.meta.env;
+// STUN works on most networks. Add a TURN server (VITE_TURN_*) for strict corporate or mobile networks.
+const ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" },
+  ...(env.VITE_TURN_URL ? [{ urls: env.VITE_TURN_URL, username: env.VITE_TURN_USERNAME, credential: env.VITE_TURN_CREDENTIAL }] : [])] };
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 
 // All the WebRTC + socket logic lives here so the UI stays simple.
@@ -16,6 +19,8 @@ export function useRoom(roomId, name, create) {
   const [notes, setNotes] = useState(null);
   const [notesLoading, setNotesLoading] = useState(false);
   const [myId, setMyId] = useState("");
+  const [meetingId, setMeetingId] = useState("");
+  const [hostId, setHostId] = useState("");
   const [mic, setMic] = useState(true);
   const [cam, setCam] = useState(true);
   const [sharing, setSharing] = useState(false);
@@ -32,6 +37,7 @@ export function useRoom(roomId, name, create) {
       pcs.current[id] = pc;
       media.current.getTracks().forEach((t) => pc.addTrack(t, media.current));
       pc.onicecandidate = (e) => e.candidate && socket.emit("signal", { to: id, data: { candidate: e.candidate } });
+      pc.onconnectionstatechange = () => setPeers((p) => (p[id] ? { ...p, [id]: { ...p[id], state: pc.connectionState } } : p));
       pc.ontrack = (e) => setPeers((p) => ({ ...p, [id]: { ...p[id], stream: e.streams[0] } }));
       setPeers((p) => ({ ...p, [id]: { name: peerName || p[id]?.name || "Guest", stream: p[id]?.stream } }));
       return pc;
@@ -64,11 +70,20 @@ export function useRoom(roomId, name, create) {
         } else if (data.candidate) await pc.addIceCandidate(data.candidate).catch(() => {});
       });
       socket.on("chat", (m) => setChat((c) => [...c, m]));
+      socket.on("host-changed", ({ hostId: h }) => setHostId(h));
+      socket.on("disconnect", () => setError("Lost connection to the server. Reload to rejoin."));
+      socket.on("meeting-ended", () => {
+        capOn.current = false; recog.current?.stop();
+        Object.values(pcs.current).forEach((pc) => pc.close());
+        media.current?.getTracks().forEach((t) => t.stop());
+        setStatus("ended");
+      });
       socket.on("transcript", (s) => setTranscript((t) => [...t, s]));
 
       socket.emit("join-room", { roomId, name, create }, async (res) => {
         if (res.error) { setError(res.error); return setStatus("error"); }
-        setMyId(res.id);
+        setMyId(res.id); setMeetingId(res.meetingId); setHostId(res.hostId);
+        setChat(res.chat || []); setNotes(res.notes || null);
         setTranscript(res.transcript || []);
         setStatus("live");
         // The newcomer calls everyone already in the room.
@@ -128,6 +143,7 @@ export function useRoom(roomId, name, create) {
   };
 
   const sendChat = (text) => sock.current.emit("chat", text);
+  const endMeeting = () => sock.current.emit("end-meeting");
   const generateNotes = () => {
     setNotesLoading(true);
     sock.current.emit("summarize", null, (res) => {
@@ -137,5 +153,5 @@ export function useRoom(roomId, name, create) {
   };
 
   return { status, error, setError, localStream, peers, chat, transcript, notes, notesLoading, mic, cam, sharing, captions,
-    toggleMic: toggle("audio", setMic), toggleCam: toggle("video", setCam), toggleShare, toggleCaptions, sendChat, generateNotes, myId };
+    toggleMic: toggle("audio", setMic), toggleCam: toggle("video", setCam), toggleShare, toggleCaptions, sendChat, generateNotes, myId, meetingId, hostId, isHost: !!myId && hostId === myId, endMeeting };
 }
